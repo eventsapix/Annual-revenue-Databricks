@@ -1,0 +1,147 @@
+import os
+from pyspark.sql import functions as F
+
+# ==============================================================================
+# CONFIGURATION & CREDENTIALS
+# Note: Use Environment Variables or Key Vault placeholders in public repos.
+# ==============================================================================
+storage_account = "adlsshootdata001"     
+container = "inputshootdata"     
+
+client_id = os.getenv("AZURE_CLIENT_ID", "YOUR_CLIENT_ID_HERE")     
+tenant_id = os.getenv("AZURE_TENANT_ID", "YOUR_TENANT_ID_HERE")     
+client_secret = os.getenv("AZURE_CLIENT_SECRET", "YOUR_CLIENT_SECRET_HERE")    
+
+# Define Azure OAuth connection settings    
+options = {    
+    "fs.azure.account.auth.type": "OAuth",    
+    "fs.azure.account.oauth.provider.type": "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider",    
+    "fs.azure.account.oauth2.client.id": client_id,    
+    "fs.azure.account.oauth2.client.secret": client_secret,    
+    "fs.azure.account.oauth2.client.endpoint": f"https://login.microsoftonline.com/{tenant_id}/oauth2/token"    
+}    
+
+path = f"abfss://{container}@{storage_account}.dfs.core.windows.net/"    
+
+# Keywords to identify target columns across monthly sheets
+keywords = [
+    "Date", "Amount to Apix", "Photographers", "Total", "Total at event",
+    "Client Name", "Shoot Info", "Shoot Location", 
+    "Shoot/ Client Info (Phone, Address,  Time and Task)", 
+    "Client Phone", "Client Email", "Time & Duration"
+]   
+
+file_names = [
+    "Jan.parquet", "Feb.parquet", "Mar.parquet", "Apr.parquet", 
+    "May.parquet", "June.parquet", "July.parquet", "August.parquet", 
+    "September.parquet", "October.parquet", "November.parquet", "December.parquet"
+]
+
+final_dfs = []   
+
+# ==============================================================================
+# DATA LOADING & HEADER MAPPING LOOP
+# ==============================================================================
+for file_name in file_names:   
+    file_path = f"{path}{file_name}"   
+    
+    # Load individual monthly Parquet file
+    df_temp = spark.read.format("parquet").options(**options).load(file_path)   
+
+    # Sample top 3 rows to dynamically inspect and map column headers
+    header_sample = df_temp.limit(3).collect()   
+    rename_map = {}   
+
+    for col_name in df_temp.columns:   
+        for row in header_sample:   
+            val = str(row[col_name])   
+            for key in keywords:   
+                if key in val and key not in rename_map.values():   
+                    rename_map[col_name] = key   
+
+    # Rename matched columns and add source file tracking
+    for old_col, new_name in rename_map.items():   
+        df_temp = df_temp.withColumnRenamed(old_col, new_name)   
+
+    df_temp = df_temp.withColumn("source_file", F.lit(file_name))   
+
+    # Keep only target mapped columns
+    valid_cols = [c for c in df_temp.columns if c in keywords or c == "source_file"]   
+    final_dfs.append(df_temp.select(*valid_cols))   
+
+print(f"Months successfully loaded: {len(final_dfs)}")   
+
+# ==============================================================================
+# UNION & CLEAN DATA
+# ==============================================================================
+combined_df = final_dfs[0]   
+for next_df in final_dfs[1:]:   
+    combined_df = combined_df.unionByName(next_df, allowMissingColumns=True)   
+
+# Clean monetary values (remove '$' and commas)
+columns_to_clean = ["Amount to Apix", "Total", "Total at event"]   
+for col_name in columns_to_clean:   
+    if col_name in combined_df.columns:   
+        combined_df = combined_df.withColumn(   
+            col_name,    
+            F.regexp_replace(F.col(col_name), r'[\$,]', '')   
+        )   
+
+# Filter out non-data header rows and null dates
+combined_df = combined_df.filter(~F.col("Date").rlike("(?i)date")).filter(F.col("Date").isNotNull())   
+display(combined_df)   
+
+# ==============================================================================
+# CALCULATE TOTALS
+# ==============================================================================
+# 1. Total Amount to Apix
+apix_total_val = combined_df.select(   
+    F.sum(F.col("Amount to Apix").try_cast("double"))   
+).collect()[0][0]   
+
+print("========================================")   
+print(f"GRAND TOTAL AMOUNT TO APIX: ${apix_total_val:,.2f}")   
+print("========================================")   
+
+# 2. Grand Total (coalesce 'Total' with fallback to 'Total at event')
+grand_total_val = combined_df.select(  
+    F.sum(  
+        F.coalesce(  
+            F.col("Total").try_cast("double"),   
+            F.col("Total at event").try_cast("double")  
+        )  
+    )  
+).collect()[0][0]  
+
+print("========================================")  
+print(f"GRAND TOTAL (All Months): ${grand_total_val:,.2f}")  
+print("========================================")  
+
+# ==============================================================================
+# AGGREGATION & EXPORT
+# ==============================================================================
+monthly_summary = combined_df.groupBy("source_file").agg( 
+    F.sum( 
+        F.coalesce( 
+            F.col("Total").try_cast("double"), 
+            F.col("Total at event").try_cast("double") 
+        ) 
+    ).alias("Monthly_Total"),  
+    F.sum(F.col("Amount to Apix").try_cast("double")).alias("Monthly_Apix"),  
+    F.count("*").alias("Row_Count") 
+).orderBy("source_file") 
+
+monthly_summary.show() 
+
+# Save aggregated results to output storage
+output_storage_account = "adlsshootdata002" 
+output_container = "outputshootdata" 
+output_path = f"abfss://{output_container}@{output_storage_account}.dfs.core.windows.net/monthly_summary_report" 
+
+monthly_summary.write \ 
+    .format("parquet") \ 
+    .options(**options) \ 
+    .mode("overwrite") \ 
+    .save(output_path) 
+
+print(f"Success! Monthly summary saved to: {output_path}")
